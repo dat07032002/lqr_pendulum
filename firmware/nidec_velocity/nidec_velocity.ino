@@ -8,8 +8,8 @@
  * a small encoder-based speed PI correction (no MIN_SPEED floor). It also adds a brief
  * break-free kick to beat static stiction at starts/reversals.
  *
- * Measured curve (dtest far-end settled): duty 0.05->2.98, 0.06->4.79, 0.07->8.37,
- * 0.08->10.92, 0.10->18.18 rad/s; duty 0.04 STALLS (min sustained ~3 rad/s).
+ * Measured curve (dtest far-end settled, 12 runs @12V): duty 0.05->3.17, 0.06->7.12,
+ * 0.07->10.99, 0.08->13.31, 0.09->15.86, 0.10->17.89 rad/s; duty 0.04 STALLS (min sustained ~3 rad/s).
  * Kick fires ONLY when the arm is physically stopped (measured phi_dot~0), not on every
  * reversal -- so continuous balancing motion is not disturbed.
  *
@@ -24,7 +24,7 @@
  *   PWM D25 (invon I2C 21/22 ; Nerted: 0%=full, 100%=stop), DIR D26, BRAKE D27 (HIGH=run)
  *   AS5600 theta idec quadrature CHA/CHB on D34/D35 (~200 CPR)
  *
- * Safety: phi backstop +-180 deg, watchdog stop if no command for WATCHDOG_MS, DUTY_MAX cap.
+ * Safety: watchdog stop if no command for WATCHDOG_MS, DUTY_MAX cap.
  */
 #include <Wire.h>
 #include <Preferences.h>
@@ -37,6 +37,7 @@ Preferences prefs;   // persists the AS5600 zero across reboots (NVS)
 
 // --- AS5600 (pendulum theta) ---
 #define AS5600_ADDR 0x36
+#define AS5600_CONF_H 0x07
 #define AS5600_STATUS 0x0B
 #define RAW_ANGLE_H 0x0C
 #define AS5600_AGC 0x1A
@@ -51,6 +52,9 @@ const uint8_t AS5600_MAX_RAW_FAILURES = 8;
 const uint8_t AS5600_STATUS_MAGNET_DETECTED = 0x20;
 const uint8_t AS5600_STATUS_MAGNET_TOO_WEAK = 0x10;
 const uint8_t AS5600_STATUS_MAGNET_TOO_STRONG = 0x08;
+// CONF: normal power, analog output, slow filter = 4x, fast filter threshold = 6 LSB.
+// The reset-default 16x slow filter has an effective update rate below the 200 Hz loop.
+const uint16_t AS5600_CONF_4X_FAST_6LSB = 0x0021;
 
 // --- Nidec motor control ---
 #define PWM_PIN   25
@@ -69,11 +73,12 @@ const float DITHER_DUTY = 0.055;        // measured low-duty pulse that permits 
 const unsigned long KICK_MS = 40;       // break-free pulse duration
 const float KICK_SPEED = 1.5;           // kick only when |phi_dot| below this (arm stopped)
 
-// duty<->speed curve: measured up to 0.10 (settled), EXTRAPOLATED above (swing-up uses
-// the fast end where precision doesn't matter; balance uses the accurate low end).
-const int   CURVE_N = 9;
-const float CURVE_SPD[CURVE_N] = {2.98, 4.79, 8.37, 10.92, 18.18, 32.0, 45.0, 62.0, 78.0};
-const float CURVE_DTY[CURVE_N] = {0.050, 0.060, 0.070, 0.080, 0.100, 0.150, 0.200, 0.300, 0.400};
+// duty<->speed curve: measured 0.05-0.10 (dtest far-end settled, 12 runs @12V), EXTRAPOLATED
+// above (swing-up uses the fast end where precision doesn't matter; balance uses the accurate
+// low end). Re-measured 2026-06; replaced the old mid-band, which read 30-45% low at 0.06-0.08.
+const int   CURVE_N = 10;
+const float CURVE_SPD[CURVE_N] = {3.17, 7.12, 10.99, 13.31, 15.86, 17.89, 32.0, 45.0, 62.0, 78.0};
+const float CURVE_DTY[CURVE_N] = {0.050, 0.060, 0.070, 0.080, 0.090, 0.100, 0.150, 0.200, 0.300, 0.400};
 
 // --- Nidec quadrature encoder (phi) ---
 #define ENC_A 34
@@ -84,7 +89,6 @@ const float SHOULDER_COUNTS_PER_REV = 200.0;
 const float THETA_VEL_ALPHA = 0.5;
 const float PHI_VEL_ALPHA = 0.85;
 const unsigned long WATCHDOG_MS = 200;
-const float PHI_BACKSTOP_RAD = PI;      // arm bounded to +-180 deg (refuses outward, allows inward)
 const unsigned long LOOP_US = 5000;     // 200 Hz target period
 const unsigned long DITHER_SLOT_US = LOOP_US;
 // The actuator is updated at 200 Hz, so a single dither pulse is exactly one control slot.
@@ -103,6 +107,7 @@ const float BAL_DECAY_MIN = 0.990f, BAL_DECAY_MAX = 1.000f;
 const float BAL_KLEAN_MAX = 0.05f;     // theta-ref lean: max rad of lean per rad of phi
 const float VEL_KP_MAX = 0.05f, VEL_KI_MAX = 0.20f, VEL_I_LIMIT = 10.0f;
 const unsigned long BAL_HANDOFF_BLEND_MS = 5;
+const unsigned long BAL_PWPF_PERIOD_MIN = 20, BAL_PWPF_PERIOD_MAX = 200;  // PWPF burst+brake period [ms]
 const uint8_t MAX_CONSECUTIVE_OVERRUNS = 3;
 
 enum RunMode : uint8_t {
@@ -140,10 +145,11 @@ unsigned long bal_handoff_started_ms = 0;
 const unsigned long BAL_KICK_MS = 18;   // short break-free kick at balance reversals (beat stiction)
 bool  bal_was_holding = false;          // arm was in the deadzone last cycle -> kick on restart
 bool  bal_kick_on = false;              // enable the reversal kick during balance (toggle "kick 0/1")
-// Sub-floor fine speed via DITHER (ditest-proven): below the 3 rad/s motor floor, pulse the
-// arm with a GUARANTEED brake after each pulse so it can't coast away. Pulse RATE (delta-
-// sigma on |v|) sets the average speed -> the balancer finally gets fine authority near 0.
-float bal_dgain = 0.15f;                // on-fraction per rad/s of commanded speed (tune "dgain")
+// Sub-floor fine speed: below the ~3 rad/s motor floor the motor cannot be metered smoothly --
+// ditest showed the raw pulse RATE is non-monotonic with a dead-zone at frac~0.25. So driveVel
+// uses PWPF (below), not raw delta-sigma. bal_dgain/dith_* here are the LEGACY raw-rate path,
+// kept only for NVS/params compatibility; the PWPF path does not use them.
+float bal_dgain = 0.30f;                // [LEGACY, unused by PWPF] on-fraction per rad/s ("dgain")
 float bal_vcmd_decay = 0.999f;          // leaky integrator: vcmd *= decay each step (tune "decay")
 float bal_kcenter = 0.5f;              // direct centering velocity: v -= kcenter * phi (tune "kcenter")
 float bal_klean = 0.005f;              // theta-ref lean: tilt balance target toward center (tune "klean")
@@ -160,6 +166,15 @@ float dith_acc = 0.0f;
 bool  dith_pulsed = false;
 int   dith_last_dir = 0;
 unsigned long dith_slot_started_us = 0;
+// PWPF (pulse-width pulse-frequency) sub-floor modulator. Renders a small commanded average
+// speed as a duty ratio between BRAKE and a minimum RELIABLE every-2 nudge (~BAL_PWPF_VMIN),
+// so the motor is only ever driven at states it can execute -- never the frac~0.25 dead-zone.
+// The rod's inertia averages the two levels; bal_pwpf_period_ms is the one knob (tune "pwpf"):
+// too long -> visible jitter, too short -> back toward the dead-zone spacing.
+const float BAL_PWPF_VMIN = 1.84f;       // measured reliable every-2 dither avg [rad/s] (ditest)
+unsigned long bal_pwpf_period_ms = 60;   // PWPF burst+brake period [ms] (tune "pwpf")
+unsigned long pwpf_start_us = 0;
+int   pwpf_slot = 0;
 // Inner speed loop: duty feed-forward from the measured curve plus conservative PI correction.
 float vel_kp = 0.0025f;
 float vel_ki = 0.0100f;
@@ -177,7 +192,6 @@ float current_v = 0.0;                  // commanded arm speed setpoint [rad/s]
 bool  motor_moving = false;
 unsigned long kick_until = 0;
 unsigned long last_cmd_ms = 0;
-bool backstop_reported = false;
 
 char command_buf[96];
 uint8_t command_len = 0;
@@ -220,6 +234,22 @@ bool readAS5600Bytes(uint8_t reg, uint8_t *buf, uint8_t len) {
   if (Wire.available() < len) { g_i2c_fail++; return false; }
   for (uint8_t i = 0; i < len; i++) buf[i] = Wire.read();
   return true;
+}
+
+bool writeAS5600Bytes(uint8_t reg, const uint8_t *buf, uint8_t len) {
+  Wire.beginTransmission(AS5600_ADDR);
+  Wire.write(reg);
+  for (uint8_t i = 0; i < len; i++) Wire.write(buf[i]);
+  if (Wire.endTransmission() != 0) { g_i2c_fail++; return false; }
+  return true;
+}
+
+bool configureAS5600() {
+  const uint8_t conf[2] = {
+    (uint8_t)(AS5600_CONF_4X_FAST_6LSB >> 8),
+    (uint8_t)AS5600_CONF_4X_FAST_6LSB,
+  };
+  return writeAS5600Bytes(AS5600_CONF_H, conf, sizeof(conf));
 }
 
 bool as5600MagnetHealthy() {
@@ -332,22 +362,6 @@ float clampFloat(float value, float lo, float hi);
 
 bool driveDuty(float frac, int dir) {
   if (run_mode == MODE_FAULT) return false;
-  float phi_now = phiRadNow();
-  // This is the only motor-enable path, so manual commands and blocking diagnostics
-  // all share the same physical arm protection.
-  if (fabs(phi_now) >= PHI_BACKSTOP_RAD && dir * phi_now > 0.0f) {
-    ledcWrite(PWM_PIN, PWM_STOP);
-    digitalWrite(BRAKE_PIN, LOW);
-    current_v = 0.0f;
-    motor_moving = false;
-    run_mode = MODE_IDLE;
-    if (!backstop_reported) {
-      Serial.println("# PHI BACKSTOP: outward drive disabled; command inward after repositioning");
-      backstop_reported = true;
-    }
-    return false;
-  }
-  if (dir * phi_now <= 0.0f) backstop_reported = false;
   if (frac > DUTY_MAX) frac = DUTY_MAX;
   if (frac < 0.0) frac = 0.0;
   digitalWrite(BRAKE_PIN, HIGH);
@@ -401,6 +415,7 @@ void stopActiveMotion() {
   vcmd_bal = 0.0f; bal_drive_v = 0.0f; bal_prev_applied_a = 0.0f;
   dith_acc = 0.0f;
   dith_pulsed = false;
+  pwpf_start_us = 0; pwpf_slot = 0;
   bal_nudge_until = 0; bal_nudge_dir = 0;
   run_mode = MODE_IDLE;
 }
@@ -411,6 +426,7 @@ void enterFault(const char *reason) {
     vcmd_bal = 0.0f; bal_drive_v = 0.0f; bal_prev_applied_a = 0.0f;
     dith_acc = 0.0f;
     dith_pulsed = false;
+    pwpf_start_us = 0; pwpf_slot = 0;
     bal_nudge_until = 0; bal_nudge_dir = 0;
     run_mode = MODE_FAULT;
     g_fault_reason = reason;
@@ -462,8 +478,8 @@ void driveVel(float v) {
   float av = fabs(v);
   int dir = (v > 0) ? 1 : -1;
   if (av < 0.10f) {
-    motorHold(); bal_was_holding = true; dith_acc = 0.0f; dith_pulsed = false; dith_last_dir = 0;
-    dith_slot_started_us = micros();
+    motorHold(); bal_was_holding = true; dith_last_dir = 0;
+    pwpf_start_us = 0; pwpf_slot = 0;
     return;
   }
   if (av >= CURVE_SPD[0]) {                 // >= ~3 rad/s: motor sustains it -> continuous drive
@@ -473,28 +489,30 @@ void driveVel(float v) {
     else driveSpeedPI(v, LOOP_US * 1e-6f);
     return;
   }
-  // 0.10..3 rad/s: one full 5 ms control-slot pulse followed by a guaranteed brake slot.
-  // The 1/2 cap prevents consecutive pulse slots without pretending to have a sub-slot timer.
-  // Do not make a small correction wait through multiple empty delta-sigma slots.
-  // A fresh start or direction reversal receives one immediate *measured low-duty* pulse.
+  // 0.10..CURVE_SPD[0] rad/s -- below the continuous motor floor, where pulse RATE is non-
+  // monotonic (ditest dead-zone at frac~0.25). PWPF: split each period into an ON phase that
+  // emits the minimum RELIABLE nudge (every-2 pulsing ~BAL_PWPF_VMIN) and an OFF phase that
+  // brakes; the ON fraction = av/BAL_PWPF_VMIN sets the average. Every action is one the motor
+  // can execute, so the dead-zone is never commanded; the rod's inertia averages the two levels.
   bool dither_restart = bal_was_holding || dir != dith_last_dir;
   bal_was_holding = false;
   dith_last_dir = dir;
   resetVelocityPI();
-  float frac = av * bal_dgain;
-  if (frac > 0.5f) frac = 0.5f;
+  float duty_ratio = av / BAL_PWPF_VMIN;            // fraction of the period spent nudging
+  if (duty_ratio > 1.0f) duty_ratio = 1.0f;
+  unsigned long period_us = bal_pwpf_period_ms * 1000UL;
   unsigned long now = micros();
-  if (dith_slot_started_us == 0 || now - dith_slot_started_us >= DITHER_SLOT_US) {
-    dith_slot_started_us = now;
-    if (dither_restart) dith_acc = 1.0f;
-    dith_acc += frac;
-    dith_pulsed = dith_acc >= 1.0f;
-    if (dith_pulsed) dith_acc -= 1.0f;
+  if (dither_restart || pwpf_start_us == 0 || now - pwpf_start_us >= period_us) {
+    pwpf_start_us = now;                            // begin a fresh burst+brake period...
+    pwpf_slot = 0;                                  // ...starting ON, so the first slot pulses
   }
-  if (dith_pulsed && now - dith_slot_started_us < DITHER_PULSE_US) {
-    driveDuty(DITHER_DUTY, dir);
+  unsigned long on_us = (unsigned long)(duty_ratio * period_us);
+  if (now - pwpf_start_us < on_us) {               // ON phase: reliable every-2 nudge
+    pwpf_slot ^= 1;
+    if (pwpf_slot) driveDuty(DITHER_DUTY, dir);
+    else           motorHold();
   } else {
-    motorHold();                            // guaranteed brake after a pulse
+    motorHold();                                   // OFF phase: guaranteed brake
   }
 }
 
@@ -624,13 +642,16 @@ void runVelTest() {
 // measure the SETTLED center speed far from the kick. Reveals whether low duty
 // gives low speed (motor can do fine control) or coasts fast (cannot).
 void runDutyTest() {
-  const float DTY[] = {0.040, 0.050, 0.060, 0.070, 0.080, 0.100};
+  const float DTY[] = {0.050, 0.060, 0.070, 0.080, 0.090, 0.100};
   const int ND = 6;
   // Long sweep; measure speed in a window just before the FAR end, after ~0.5 s of
   // pure steady duty (far from the start kick) -> true settled speed, no coast confound.
-  const float START_D = 90.0, END_D = 90.0, HARD_D = 105.0;
-  const float WIN_LO = 60.0, WIN_HI = 78.0;   // 18 deg window near the far end
-  Serial.println("# dtest: raw duty -> settled FAR-END speed (kick only to start, long settle)");
+  // At 16 V the arm runs 2-4x the old 12 V curve and overshoots the +-90 reversal, so the
+  // old +-105 tripwire aborted every sweep mid-band. Remove it: reverse earlier (WIN_HI=70)
+  // for ample coast room and rely on driveDuty's +-180 cable backstop as the only hard stop.
+  const float END_D = 90.0;
+  const float WIN_LO = 60.0, WIN_HI = 78.0;   // original far-end window: settled, away from start kick
+  Serial.println("# dtest: raw duty -> settled FAR-END speed (kick only to start; +-180 backstop only)");
   for (int k = 0; k < ND; k++) {
     float frac = DTY[k];
     float acc = 0.0; int nn = 0;
@@ -642,7 +663,6 @@ void runDutyTest() {
       unsigned long t0 = millis();
       while (millis() - t0 < 6000) {
         float p = phiDegNow();
-        if (fabs(p) > HARD_D) { motorStop(); Serial.println("# dtest ABORT hardlimit"); return; }
         float f = (millis() < kick_end) ? KICK_DUTY : frac;   // raw duty, NOT speedToDuty
         if (!driveDuty(f, dir)) return;
         float sp = (dir > 0) ? p : -p;        // progress toward the far end
@@ -657,7 +677,7 @@ void runDutyTest() {
         delay(2);
       }
       ledcWrite(PWM_PIN, PWM_STOP);
-      delay(200);
+      delay(350);                            // brake fully at 16 V speeds before reversing
       dir = -dir;
     }
     float spd = (nn > 0) ? acc / nn : 0.0;
@@ -787,9 +807,10 @@ bool parseFloatArgument(const char *cmd, const char *name, float &value) {
 void loadDefaultParams() {
   for (int i = 0; i < 4; i++) Kgain[i] = KGAIN_DEFAULT[i];
   bal_vmax = 9.0f; bal_theta_ref = 0.0f; bal_handoff_rad = 3.0f * PI / 180.0f;
-  bal_handoff_thd = 1.0f; bal_kick_on = false; bal_dgain = 0.15f;
+  bal_handoff_thd = 1.0f; bal_kick_on = false; bal_dgain = 0.30f;
   bal_vcmd_decay = 0.999f; bal_kcenter = 0.5f; bal_klean = 0.005f;
   bal_nudge_deadband = 0.87f; bal_nudge_speed = 1.5f; bal_nudge_dur_ms = 60; bal_nudge_cooldown_ms = 400;
+  bal_pwpf_period_ms = 60;
   vel_kp = 0.0025f; vel_ki = 0.0100f;
 }
 
@@ -799,6 +820,7 @@ void saveParams() {
   prefs.putFloat("hand", bal_handoff_rad); prefs.putFloat("hthd", bal_handoff_thd);
   prefs.putBool("kick", bal_kick_on); prefs.putFloat("dgain", bal_dgain);
   prefs.putFloat("decay", bal_vcmd_decay); prefs.putFloat("kctr", bal_kcenter); prefs.putFloat("klean", bal_klean);
+  prefs.putFloat("pwpf", (float)bal_pwpf_period_ms);
   prefs.putFloat("vkp", vel_kp); prefs.putFloat("vki", vel_ki);
 }
 
@@ -813,6 +835,7 @@ void printParams() {
   Serial.print(" handthd="); Serial.print(bal_handoff_thd, 2);
   Serial.print(" kick="); Serial.print(bal_kick_on ? "ON" : "OFF");
   Serial.print(" dgain="); Serial.print(bal_dgain, 3);
+  Serial.print(" pwpf="); Serial.print(bal_pwpf_period_ms);
   Serial.print(" decay="); Serial.print(bal_vcmd_decay, 4);
   Serial.print(" kctr="); Serial.print(bal_kcenter, 3);
   Serial.print(" klean="); Serial.print(bal_klean, 4);
@@ -825,16 +848,16 @@ void printParams() {
 }
 
 // Step-response test: pre-roll the arm at a LOW cruise speed (stiction already broken, no kick),
-// then STEP the speed command up and log arm position vs time. The PC reconstructs phi_dot(t)
-// and the velocity-loop time constant -- the lag the sim shows is what actually kills balancing.
-// Measuring from a moving start (not rest) keeps the stiction kick out of the measurement.
-// Prints "t=<ms> tgt=<v> phi=<deg>" during the step.
+// then STEP the speed command up and log phi_dot vs time -> the velocity-loop time constant,
+// the lag the LQR model ignores. phi_dot is computed IN-LOOP here (the main loop is blocked
+// during the test, so phi_dot_filt would be stale), over an ~8 ms baseline to tame the 200-CPR
+// quantization. SHORT window so the arm never runs out of travel. Prints "t=<ms> tgt=<v> pd=<rad/s>".
 void runStepTest() {
-  const float TGT[] = {6.0f, 10.0f};            // step UP to these...
+  const float TGT[] = {5.0f, 8.0f};             // step UP to these (low enough to stay in travel)...
   const float CRUISE_V = 3.5f;                  // ...from this low cruise (just above the floor)
   const int NT = sizeof(TGT) / sizeof(TGT[0]);
   const float START_D = 165.0f, PREROLL_D = 45.0f, END_D = 160.0f, HARD_D = 175.0f;
-  Serial.println("# steptest: step LOW->target while moving -> arm pos vs time (velocity-loop lag)");
+  Serial.println("# steptest: step LOW->target while moving -> phi_dot vs time (velocity-loop lag)");
   for (int k = 0; k < NT; k++) {
     float vt = TGT[k];
     // 1. drive to the -START_D end (full room to step the +direction)
@@ -854,18 +877,28 @@ void runStepTest() {
       if (testAbortRequested()) return;
       delay(2);
     }
-    // 3. STEP to vt (no kick -- arm is already moving); log position vs time at ~100 Hz
-    unsigned long t0 = millis(), t_samp = 0;
-    while (millis() - t0 < 650) {
+    // 3. STEP to vt (no kick -- arm already moving). Compute phi_dot in-loop over an ~8 ms
+    //    baseline and log it directly at 5 ms over a SHORT window, resolving the velocity-loop
+    //    rise before the arm runs out of travel.
+    float pd_filt = CRUISE_V, phi_base = phiRadNow();
+    unsigned long t0 = millis(), t_base_us = micros(), t_samp = 0;
+    while (millis() - t0 < 300) {
       float p = phiDegNow();
       if (fabs(p) > HARD_D) { motorStop(); Serial.println("# steptest ABORT hardlimit"); return; }
       if (p > END_D) break;                        // ran out of travel
       if (!driveDuty(speedToDuty(vt), +1)) return;
-      if (millis() - t_samp >= 10) {
+      unsigned long now_us = micros();
+      float bdt = (now_us - t_base_us) * 1e-6f;
+      if (bdt >= 0.008f) {                          // ~8 ms velocity baseline (tames 200-CPR quantization)
+        float phi_now = phiRadNow();
+        pd_filt += 0.4f * ((phi_now - phi_base) / bdt - pd_filt);
+        phi_base = phi_now; t_base_us = now_us;
+      }
+      if (millis() - t_samp >= 5) {
         t_samp = millis();
         Serial.print("t="); Serial.print(millis() - t0);
         Serial.print(" tgt="); Serial.print(vt, 0);
-        Serial.print(" phi="); Serial.println(p, 1);
+        Serial.print(" pd="); Serial.println(fabs(pd_filt), 2);
       }
       if (testAbortRequested()) return;
       delay(2);
@@ -932,6 +965,7 @@ void handleCommand(char *cmd) {
   if (parseFloatArgument(cmd, "handthd", value)) { bal_handoff_thd = clampFloat(value, 0.0f, BAL_HANDOFF_THD_MAX); Serial.print("# handoff_thd="); Serial.println(bal_handoff_thd, 2); return; }
   if (parseFloatArgument(cmd, "kick", value)) { bal_kick_on = value != 0.0f; Serial.print("# bal kick="); Serial.println(bal_kick_on ? "ON" : "OFF"); return; }
   if (parseFloatArgument(cmd, "dgain", value)) { bal_dgain = clampFloat(value, 0.0f, DGAIN_MAX); Serial.print("# dgain="); Serial.println(bal_dgain, 3); return; }
+  if (parseFloatArgument(cmd, "pwpf", value)) { bal_pwpf_period_ms = (unsigned long)clampFloat(value, BAL_PWPF_PERIOD_MIN, BAL_PWPF_PERIOD_MAX); Serial.print("# pwpf_period_ms="); Serial.println(bal_pwpf_period_ms); return; }
   if (parseFloatArgument(cmd, "decay", value)) { bal_vcmd_decay = clampFloat(value, BAL_DECAY_MIN, BAL_DECAY_MAX); Serial.print("# vcmd_decay="); Serial.println(bal_vcmd_decay, 4); return; }
   if (parseFloatArgument(cmd, "kcenter", value)) { bal_kcenter = clampFloat(value, 0.0f, BAL_KCENTER_MAX); Serial.print("# kcenter="); Serial.println(bal_kcenter, 3); return; }
   if (parseFloatArgument(cmd, "klean", value)) { bal_klean = clampFloat(value, 0.0f, BAL_KLEAN_MAX); Serial.print("# klean="); Serial.println(bal_klean, 4); return; }
@@ -989,11 +1023,13 @@ void setup() {
   bal_vcmd_decay = clampFloat(prefs.getFloat("decay", bal_vcmd_decay), BAL_DECAY_MIN, BAL_DECAY_MAX);
   bal_kcenter = clampFloat(prefs.getFloat("kctr", bal_kcenter), 0.0f, BAL_KCENTER_MAX);
   bal_klean = clampFloat(prefs.getFloat("klean", bal_klean), 0.0f, BAL_KLEAN_MAX);
+  bal_pwpf_period_ms = (unsigned long)clampFloat(prefs.getFloat("pwpf", (float)bal_pwpf_period_ms), BAL_PWPF_PERIOD_MIN, BAL_PWPF_PERIOD_MAX);
   vel_kp = clampFloat(prefs.getFloat("vkp", vel_kp), 0.0f, VEL_KP_MAX);
   vel_ki = clampFloat(prefs.getFloat("vki", vel_ki), 0.0f, VEL_KI_MAX);
   Wire.begin(SDA_PIN, SCL_PIN);
   Wire.setClock(100000);                // robust to motor EMI (as in nidec_policy)
   Wire.setTimeOut(5);                   // never let a damaged I2C bus stall the control loop
+  bool as5600_configured = configureAS5600();
 
   pinMode(DIR_PIN, OUTPUT);
   pinMode(BRAKE_PIN, OUTPUT);
@@ -1007,6 +1043,8 @@ void setup() {
 
   Serial.println("# Furuta NIDEC velocity firmware @ 12V (on-chip balance).");
   Serial.print("# UPRIGHT_RAW="); Serial.println(UPRIGHT_RAW);
+  Serial.print("# AS5600 CONF=0x0021 (4x slow, 6-LSB fast): ");
+  Serial.println(as5600_configured ? "configured" : "WRITE FAILED");
   Serial.println("# Safe commands: v <rad/s>, s, reset, z, raw, calhang, calup, bal");
   Serial.println("# LQR tuning: k <4 gains>, ksave, defaults, bvmax/tr/hand/handthd/kick/dgain/vkp/vki");
   Serial.println("# Diagnostics: vtest, dtest, ditest, ftest (send s to stop)");

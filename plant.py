@@ -34,7 +34,7 @@ import scipy.linalg
 
 # --- geometry (uniform rod, no tip mass) ---------------------------------
 G = 9.81          # gravity                       [m/s^2]
-L_ROD = 0.075     # pendulum rod length           [m]
+L_ROD = 0.070     # pendulum rod length           [m]  (measured: 7 cm uniform, no tip mass)
 L_ARM = 0.035     # arm pivot radius              [m]
 # mass cancels for a uniform rod, so it never appears below.
 
@@ -44,8 +44,8 @@ L_ARM = 0.035     # arm pivot radius              [m]
 # BETA sign measured FLIPPED on hardware (sign_check.py: +arm velocity -> -theta_dot),
 # so it is negative; magnitude is pure geometry. This makes the LQR and swing-up steer
 # the correct way on the real rig.
-ALPHA = 3.0 * G / (2.0 * L_ROD)          # ~= 196.2
-BETA = -3.0 * L_ARM / (2.0 * L_ROD)      # ~= -0.70  (hardware coupling sign)
+ALPHA = 3.0 * G / (2.0 * L_ROD)          # ~= 210.2  (sqrt ~= 14.5 rad/s; hang period ~= 433 ms)
+BETA = -3.0 * L_ARM / (2.0 * L_ROD)      # ~= -0.75  (hardware coupling sign)
 
 # --- control timing (measured ESP32 rate, see check_rate.py) --------------
 CONTROL_HZ = 166.0
