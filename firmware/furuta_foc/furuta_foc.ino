@@ -83,6 +83,11 @@ RunMode run_mode = MODE_IDLE;
 float rl_prev_action = 0.0f;
 float rl_phi_ref = 0.0f;
 const float RL_ARM_LIMIT = 160.0f * PI / 180.0f;   // PC-in-loop used the same cable guard
+// Boot auto-start: a few seconds after power-on, engage MODE_RL automatically (swing-up from
+// hanging + balance), so it's plug-and-play. Any serial command cancels it (so you can stop it).
+bool rl_autostart_pending = true;
+unsigned long boot_ms = 0;
+const unsigned long RL_AUTOSTART_MS = 4000;        // delay before auto-engage
 
 float bal_theta_ref = 0.0f;
 float bal_handoff_rad = 5.0f * PI / 180.0f;
@@ -409,6 +414,7 @@ void handleCommand(char *cmd) {
   while (len > 0 && cmd[len-1] == ' ') cmd[--len] = '\0';
   for (size_t i = 0; cmd[i]; i++) cmd[i] = tolower(cmd[i]);
   if (!*cmd) return;
+  rl_autostart_pending = false;     // any command cancels the boot auto-start
 
   if (!strcmp(cmd, "s") || !strcmp(cmd, "0")) {
     run_mode = MODE_IDLE; manual_voltage = 0; motorOff();
@@ -578,7 +584,10 @@ void setup() {
   loop_us = micros();
 
   Serial.println("# Furuta FOC Balance (GM3506 + AS5048A + AS5600)");
-  Serial.println("# cmds: bal | t <V> | s | k <4> | tr <deg> | log | nolog | calhang | calup | calfoc | clearcal | params");
+  Serial.println("# cmds: rl | bal | t <V> | s | k <4> | tr <deg> | log | nolog | calhang | calup | calfoc | clearcal | params");
+  boot_ms = millis();
+  Serial.print("# RL auto-start in "); Serial.print(RL_AUTOSTART_MS / 1000);
+  Serial.println("s (any command cancels; 's' to stop)");
 }
 
 // ============================================================
@@ -629,6 +638,14 @@ void loop() {
   loop_us = now;
 
   updateSensors(dt);
+
+  // Boot auto-start: engage the RL policy a few seconds after power-on (plug-and-play).
+  if (rl_autostart_pending && millis() - boot_ms > RL_AUTOSTART_MS) {
+    rl_autostart_pending = false;
+    rl_prev_action = 0.0f; rl_phi_ref = phi_full;     // recenter arm at engage
+    run_mode = MODE_RL;
+    Serial.println("# auto-start: RL swing-up + balance");
+  }
 
   switch (run_mode) {
     case MODE_BAL_ARMED:
