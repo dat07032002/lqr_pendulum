@@ -10,20 +10,24 @@
  *   Pend enc: 21->SDA 22->SCL (AS5600 I2C, 12-bit, theta=0 upright)
  *   Power:    TMC6300 VIO->3V3, VIN->11V
  *
- * Commands (Serial 115200):
+ * Commands (Serial 921600):
  *   bal           arm balance (lift the rod to upright)
  *   t <volts>     direct torque/voltage
  *   s / 0         stop
  *   k <4 gains>   set LQR gains
  *   tr <deg>      theta trim
  *   hand <deg>    handoff window
+ *   log / nolog   toggle per-tick system-ID stream (log=[t_ms,phi,theta,phi_dot,theta_dot,V,theta_raw])
  *   params        print all parameters
- *   calhang       calibrate AS5600 (pendulum hanging)
+ *   calhang/calup calibrate AS5600 (hanging / upright); saved to flash
+ *   calfoc        re-run FOC calibration and save; clearcal wipes all cal
  *   raw           print AS5600 raw angle
  */
 #include <SPI.h>
 #include <Wire.h>
 #include <math.h>
+#include <Preferences.h>   // NVS flash storage for FOC + AS5600 calibration
+#include "policy_weights.h" // RL actor weights (rl/export_policy.py) -> MODE_RL on-chip MLP
 
 // === Pin definitions ===
 #define UH 25
@@ -42,15 +46,21 @@ const float V_SUPPLY = 11.0f;
 const int PWM_MAX = 255;
 const float V_LIMIT_MAX = 10.0f;
 
-// === FOC calibration (found by auto-sweep) ===
+// === FOC calibration (found by auto-sweep, persisted to NVS) ===
 int foc_dir = -1;
 float foc_offset = 0.0f;
+bool foc_valid = false;            // true once FOC has been calibrated (or loaded)
+Preferences prefs;                 // NVS namespace "furuta"
 
 // === AS5600 (pendulum theta, I2C) ===
 #define AS5600_ADDR 0x36
 #define RAW_ANGLE_H 0x0C
 int UPRIGHT_RAW = 0;
 const int AS5600_MAX_RAW_STEP = 768;
+
+// === Sensor bus speeds (raised from defaults for lower read latency) ===
+const uint32_t SPI_HZ = 1000000;   // AS5048A SPI clock — 4 MHz corrupted drive reads; back to known-good 1 MHz
+const uint32_t I2C_HZ = 400000;    // AS5600 I2C clock (was 100 kHz; AS5600 not in the arm-torque path)
 
 // === LQR + Observer (from balance_torque.py) ===
 const float AD[16] = {1.000000f, -0.001050f, 0.004855f, -0.000002f,
@@ -65,8 +75,14 @@ const float LOBS[12] = {0.990201f, -0.001070f, 0.004634f,
 float Kgain[4] = {-4.656349f, -62.347487f, -1.531077f, -4.535903f};
 
 // === Runtime state ===
-enum RunMode : uint8_t { MODE_IDLE, MODE_MANUAL, MODE_BAL_ARMED, MODE_BALANCING };
+enum RunMode : uint8_t { MODE_IDLE, MODE_MANUAL, MODE_BAL_ARMED, MODE_BALANCING, MODE_RL };
 RunMode run_mode = MODE_IDLE;
+
+// RL on-chip policy state (MODE_RL): prev_action goes into the obs; phi_ref recenters the
+// arm at engage so the policy's arm-centering matches the sim (which starts arm near 0).
+float rl_prev_action = 0.0f;
+float rl_phi_ref = 0.0f;
+const float RL_ARM_LIMIT = 160.0f * PI / 180.0f;   // PC-in-loop used the same cable guard
 
 float bal_theta_ref = 0.0f;
 float bal_handoff_rad = 5.0f * PI / 180.0f;
@@ -78,6 +94,18 @@ float manual_voltage = 0.0f;
 
 float xhat[4] = {0, 0, 0, 0};
 float bal_prev_V = 0.0f;
+
+// Last voltage actually commanded to the motor (set in driveVoltage, for logging)
+float last_V = 0.0f;
+
+// System-ID streaming: when on, print one log=[...] line per control tick.
+bool stream_log = false;
+
+// Velocity-filter EMA weights (new-sample fraction). Higher = lower lag, more noise.
+// phi_dot was 0.15 (~28 ms lag) — too laggy given the clean 14-bit arm encoder + the
+// Kalman observer that already smooths. Set to 0.50 (~5 ms lag, matches theta_dot;
+// noise 0.08 rad/s << operating 5-19 rad/s). Runtime-tunable via 'pdf <a>'.
+float phi_dot_alpha = 0.50f;
 
 // Sensor state
 float phi_angle = 0.0f;          // arm angle from AS5048A [rad]
@@ -105,10 +133,25 @@ uint16_t readAS5048A() {
   uint16_t temp = command; int parity = 0;
   while (temp) { parity ^= (temp & 1); temp >>= 1; }
   if (parity) command |= (1 << 15);
-  SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE1));
+  SPI.beginTransaction(SPISettings(SPI_HZ, MSBFIRST, SPI_MODE1));
   digitalWrite(CS_PIN, LOW); SPI.transfer16(command); digitalWrite(CS_PIN, HIGH);
   delayMicroseconds(1);
   digitalWrite(CS_PIN, LOW); uint16_t r = SPI.transfer16(0xFFFF); digitalWrite(CS_PIN, HIGH);
+  SPI.endTransaction();
+  return r & 0x3FFF;
+}
+
+// Read any AS5048A register (14-bit data). Used for diagnostics (DIAAGC, MAGNITUDE).
+uint16_t readAS5048Reg(uint16_t addr) {
+  uint16_t cmd = 0x4000 | (addr & 0x3FFF);              // bit14 = read
+  uint16_t t = cmd; int p = 0; while (t) { p ^= (t & 1); t >>= 1; }
+  if (p) cmd |= 0x8000;
+  uint16_t nop = 0x4000 | 0x3FFF; t = nop; p = 0; while (t) { p ^= (t & 1); t >>= 1; }
+  if (p) nop |= 0x8000;
+  SPI.beginTransaction(SPISettings(SPI_HZ, MSBFIRST, SPI_MODE1));
+  digitalWrite(CS_PIN, LOW); SPI.transfer16(cmd); digitalWrite(CS_PIN, HIGH);
+  delayMicroseconds(1);
+  digitalWrite(CS_PIN, LOW); uint16_t r = SPI.transfer16(nop); digitalWrite(CS_PIN, HIGH);
   SPI.endTransaction();
   return r & 0x3FFF;
 }
@@ -125,6 +168,31 @@ bool readAS5600(uint16_t &raw) {
   uint8_t h = Wire.read(), l = Wire.read();
   raw = ((h & 0x0F) << 8) | l;
   return true;
+}
+
+// AS5600 register reads (for STATUS/AGC/MAGNITUDE health check).
+uint8_t as5600Reg8(uint8_t reg) {
+  Wire.beginTransmission(AS5600_ADDR); Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return 0xFF;
+  Wire.requestFrom(AS5600_ADDR, 1);
+  return Wire.available() ? Wire.read() : 0xFF;
+}
+uint16_t as5600Reg16(uint8_t reg) {
+  Wire.beginTransmission(AS5600_ADDR); Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return 0xFFFF;
+  Wire.requestFrom(AS5600_ADDR, 2);
+  if (Wire.available() < 2) return 0xFFFF;
+  uint8_t h = Wire.read(), l = Wire.read();
+  return ((h & 0x0F) << 8) | l;
+}
+
+// Set the AS5600 internal slow filter (CONF SF bits[9:8]). 0=16x..3=2x. Lower = less lag.
+void setAS5600SlowFilter(uint8_t sf) {
+  Wire.beginTransmission(AS5600_ADDR);
+  Wire.write(0x07);                 // CONF high byte
+  Wire.write(sf & 0x03);            // SF in bits[1:0] of the high byte (=bits 8-9)
+  Wire.write(0x00);                 // CONF low byte: PM/HYST/OUTS/PWMF all default
+  Wire.endTransmission();
 }
 
 float wrapToPi(float x) {
@@ -156,12 +224,14 @@ void setFOC(float elec_angle, float voltage) {
 void motorOff() {
   analogWrite(UH, 0); analogWrite(VH, 0); analogWrite(WH, 0);
   digitalWrite(UL, LOW); digitalWrite(VL, LOW); digitalWrite(WL, LOW);
+  last_V = 0.0f;
 }
 
 void driveVoltage(float V) {
   float sa = readAS5048A() * 2.0f * PI / 16384.0f;
   float ea = foc_dir * sa * POLE_PAIRS - foc_offset;
   V = constrain(V, -voltage_limit, voltage_limit);
+  last_V = V;
   setFOC(ea, V);
 }
 
@@ -181,7 +251,7 @@ void updateSensors(float dt) {
   phi_full += d_phi * foc_dir;
   phi_prev = sa;
   phi_angle = phi_full;
-  if (dt > 0) phi_dot_filt = 0.85f * phi_dot_filt + 0.15f * (d_phi * foc_dir / dt);
+  if (dt > 0) phi_dot_filt = (1.0f - phi_dot_alpha) * phi_dot_filt + phi_dot_alpha * (d_phi * foc_dir / dt);
 
   // AS5600: pendulum angle (theta)
   uint16_t raw;
@@ -209,29 +279,41 @@ void updateSensors(float dt) {
 // ============================================================
 // FOC auto-calibration
 // ============================================================
+// Bidirectional sweep calibration: for each (dir, offset) drive BOTH +V and -V and score
+// by min(|+motion|, |-motion|) with opposite signs — i.e. pick the offset that gives strong
+// torque BOTH ways (symmetric). The old version maximized +motion only, so it could land on
+// an asymmetric offset (the 30-deg lottery: 300 symmetric, 150/270 not). 2.0 V / 120 ms/step.
+const float CAL_V = 2.0f;
+const unsigned long CAL_STEP_MS = 120;
+
+float calMotion(int dir, float offset, float V) {
+  float start = readAS5048A() * 2.0f * PI / 16384.0f;
+  unsigned long t0 = millis();
+  while (millis() - t0 < CAL_STEP_MS) {
+    float sa = readAS5048A() * 2.0f * PI / 16384.0f;
+    setFOC(dir * sa * POLE_PAIRS - offset, V);
+    delayMicroseconds(200);
+  }
+  float end = readAS5048A() * 2.0f * PI / 16384.0f;
+  motorOff(); delay(120);
+  float m = end - start;
+  if (m > PI) m -= 2.0f * PI;
+  if (m < -PI) m += 2.0f * PI;
+  return m;
+}
+
 void calibrateFOC() {
-  Serial.println("# FOC calibrating...");
-  float best_motion = 0, best_offset = 0;
+  Serial.println("# FOC calibrating (bidirectional sweep)...");
+  float best_score = -1.0f, best_offset = 0.0f;
   int best_dir = 1;
   for (int dir = -1; dir <= 1; dir += 2) {
     for (int k = 0; k < 12; k++) {
       float offset = k * (2.0f * PI / 12.0f);
-      float start = readAS5048A() * 2.0f * PI / 16384.0f;
-      unsigned long t0 = millis();
-      while (millis() - t0 < 200) {
-        float sa = readAS5048A() * 2.0f * PI / 16384.0f;
-        float ea = dir * sa * POLE_PAIRS - offset;
-        setFOC(ea, 4.0f);
-        delayMicroseconds(200);
-      }
-      float end = readAS5048A() * 2.0f * PI / 16384.0f;
-      motorOff(); delay(150);
-      float motion = end - start;
-      if (motion > PI) motion -= 2.0f*PI;
-      if (motion < -PI) motion += 2.0f*PI;
-      if (fabsf(motion) > fabsf(best_motion)) {
-        best_motion = motion; best_offset = offset; best_dir = dir;
-      }
+      float mp = calMotion(dir, offset, CAL_V);
+      float mm = calMotion(dir, offset, -CAL_V);
+      // strong BOTH ways and opposite signs -> symmetric torque
+      float score = (mp * mm < 0.0f) ? fminf(fabsf(mp), fabsf(mm)) : 0.0f;
+      if (score > best_score) { best_score = score; best_offset = offset; best_dir = dir; }
     }
   }
   foc_dir = best_dir;
@@ -239,7 +321,24 @@ void calibrateFOC() {
   motorOff();
   Serial.print("# FOC: dir="); Serial.print(foc_dir);
   Serial.print(" offset="); Serial.print(foc_offset * 57.3f, 0);
-  Serial.print(" motion="); Serial.println(best_motion * 57.3f, 1);
+  Serial.print(" sym_motion="); Serial.println(best_score * 57.3f, 1);
+}
+
+// ============================================================
+// Calibration persistence (NVS / flash)
+// ============================================================
+void saveCal() {
+  prefs.putInt("foc_dir", foc_dir);
+  prefs.putFloat("foc_off", foc_offset);
+  prefs.putInt("up_raw", UPRIGHT_RAW);
+  prefs.putBool("foc_ok", foc_valid);
+}
+
+void loadCal() {
+  foc_dir    = prefs.getInt("foc_dir", -1);
+  foc_offset = prefs.getFloat("foc_off", 0.0f);
+  UPRIGHT_RAW = prefs.getInt("up_raw", 0);
+  foc_valid  = prefs.getBool("foc_ok", false);
 }
 
 // ============================================================
@@ -266,7 +365,17 @@ void balanceStep(float dt) {
     return;
   }
 
-  // Observer: xhat[k] = AD*xhat[k-1] + BD*V[k-1] + L*(y - C*xhat[k-1])
+  // LQR FIRST: V = -K * xhat, using the CURRENT estimate. Computing the control
+  // before propagating the observer (and then propagating with THIS V) is the
+  // correct predictor-form order. Propagating first with the previous step's
+  // voltage -- as this code did before -- makes the combined observer+LQR loop
+  // unstable (augmented |eig| ~1.17) even though K and L are each stable. See sim.py.
+  float th_err = xhat[1] - bal_theta_ref;
+  float V = -(Kgain[0]*xhat[0] + Kgain[1]*th_err + Kgain[2]*xhat[2] + Kgain[3]*xhat[3]);
+  V = constrain(V, -voltage_limit, voltage_limit);
+  driveVoltage(V);
+
+  // Observer: xhat[k+1] = AD*xhat[k] + BD*V[k] + L*(y - C*xhat[k])
   float in0 = phi_angle - xhat[0];
   float in1 = wrapToPi(theta_angle - xhat[1]);
   float in2 = phi_dot_filt - xhat[2];
@@ -274,21 +383,15 @@ void balanceStep(float dt) {
   for (int i = 0; i < 4; i++) {
     float ax = AD[i*4]*xhat[0] + AD[i*4+1]*xhat[1] + AD[i*4+2]*xhat[2] + AD[i*4+3]*xhat[3];
     float lx = LOBS[i*3]*in0 + LOBS[i*3+1]*in1 + LOBS[i*3+2]*in2;
-    xn[i] = ax + BD[i]*bal_prev_V + lx;
+    xn[i] = ax + BD[i]*V + lx;
   }
   for (int i = 0; i < 4; i++) xhat[i] = xn[i];
 
-  // LQR: V = -K * xhat
-  float th_err = xhat[1] - bal_theta_ref;
-  float V = -(Kgain[0]*xhat[0] + Kgain[1]*th_err + Kgain[2]*xhat[2] + Kgain[3]*xhat[3]);
-  V = constrain(V, -voltage_limit, voltage_limit);
-
   bal_prev_V = V;
-  driveVoltage(V);
 
-  // Telemetry
+  // Telemetry (suppressed while the ID log stream is active so it stays parseable)
   static unsigned long last_print = 0;
-  if (millis() - last_print > 250) {
+  if (!stream_log && millis() - last_print > 250) {
     last_print = millis();
     Serial.print("# bal th="); Serial.print(theta_angle * 57.3f, 1);
     Serial.print(" phi="); Serial.print(phi_angle * 57.3f, 0);
@@ -315,6 +418,19 @@ void handleCommand(char *cmd) {
     run_mode = MODE_BAL_ARMED;
     Serial.println("# balance armed: lift the rod upright"); return;
   }
+  if (!strcmp(cmd, "rl")) {
+    rl_prev_action = 0.0f; rl_phi_ref = phi_full;   // recenter arm at engage
+    run_mode = MODE_RL;
+    Serial.println("# RL policy on (on-chip MLP). hold rod upright; 's' to stop"); return;
+  }
+  if (!strcmp(cmd, "log")) {
+    stream_log = true;
+    Serial.println("# log on: log=[t_ms,phi,theta,phi_dot,theta_dot,V,theta_raw]"); return;
+  }
+  if (!strcmp(cmd, "nolog")) {
+    stream_log = false;
+    Serial.println("# log off"); return;
+  }
   if (!strcmp(cmd, "params") || !strcmp(cmd, "?")) {
     Serial.print("# K="); for (int i=0;i<4;i++) { Serial.print(Kgain[i],2); Serial.print(i<3?",":"|"); }
     Serial.print(" vlim="); Serial.print(voltage_limit, 1);
@@ -334,14 +450,46 @@ void handleCommand(char *cmd) {
   if (!strcmp(cmd, "calhang")) {
     uint16_t r; if (readAS5600(r)) {
       UPRIGHT_RAW = (r + 2048) % 4096;
-      Serial.print("# UPRIGHT_RAW="); Serial.println(UPRIGHT_RAW);
+      saveCal();
+      Serial.print("# UPRIGHT_RAW="); Serial.print(UPRIGHT_RAW);
+      Serial.println(" (saved)");
     } return;
   }
   if (!strcmp(cmd, "calup")) {
     uint16_t r; if (readAS5600(r)) {
       UPRIGHT_RAW = r;
-      Serial.print("# UPRIGHT_RAW="); Serial.println(UPRIGHT_RAW);
+      saveCal();
+      Serial.print("# UPRIGHT_RAW="); Serial.print(UPRIGHT_RAW);
+      Serial.println(" (saved)");
     } return;
+  }
+  if (!strcmp(cmd, "health")) {
+    uint8_t st = as5600Reg8(0x0B), agc = as5600Reg8(0x1A);
+    uint16_t mag = as5600Reg16(0x1B);
+    Serial.print("# AS5600 STATUS=0x"); Serial.print(st, HEX);
+    Serial.print(" MD="); Serial.print((st >> 5) & 1);
+    Serial.print(" ML(too-strong)="); Serial.print((st >> 4) & 1);
+    Serial.print(" MH(too-weak)="); Serial.print((st >> 3) & 1);
+    Serial.print(" AGC="); Serial.print(agc); Serial.print("/128(3V3) MAG="); Serial.println(mag);
+    uint16_t d = readAS5048Reg(0x3FFD), m2 = readAS5048Reg(0x3FFE);
+    Serial.print("# AS5048A AGC="); Serial.print(d & 0xFF);
+    Serial.print("/255 OCF="); Serial.print((d >> 8) & 1);
+    Serial.print(" COF="); Serial.print((d >> 9) & 1);
+    Serial.print(" CompLow(weak)="); Serial.print((d >> 10) & 1);
+    Serial.print(" CompHigh(strong)="); Serial.print((d >> 11) & 1);
+    Serial.print(" MAG="); Serial.println(m2);
+    return;
+  }
+  if (!strcmp(cmd, "calfoc")) {
+    Serial.println("# re-running FOC calibration (arm will move)...");
+    calibrateFOC();
+    foc_valid = true; saveCal();
+    Serial.println("# FOC cal saved"); return;
+  }
+  if (!strcmp(cmd, "clearcal")) {
+    prefs.clear();
+    foc_valid = false;
+    Serial.println("# all calibration cleared; reboot to re-calibrate"); return;
   }
 
   float val;
@@ -356,6 +504,10 @@ void handleCommand(char *cmd) {
   if (sscanf(cmd, "hand %f", &val) == 1) {
     bal_handoff_rad = val * PI / 180.0f;
     Serial.print("# hand="); Serial.println(val, 1); return;
+  }
+  if (sscanf(cmd, "pdf %f", &val) == 1) {
+    phi_dot_alpha = constrain(val, 0.05f, 1.0f);
+    Serial.print("# phi_dot_alpha="); Serial.println(phi_dot_alpha, 2); return;
   }
   if (sscanf(cmd, "vlim %f", &val) == 1) {
     voltage_limit = constrain(val, 0.5f, V_LIMIT_MAX);
@@ -375,17 +527,21 @@ void handleCommand(char *cmd) {
     } else Serial.println("# usage: k <phi> <th> <phid> <thd>");
     return;
   }
-  Serial.println("# cmds: bal s t<V> k<4> tr<d> hand<d> vlim<V> raw calhang calup params");
+  Serial.println("# cmds: bal s t<V> k<4> tr<d> hand<d> vlim<V> log nolog raw health calhang calup calfoc clearcal params");
 }
 
 // ============================================================
 // Setup & Loop
 // ============================================================
 void setup() {
-  Serial.begin(115200);
+  Serial.begin(921600);
   pinMode(UH, OUTPUT); pinMode(UL, OUTPUT);
   pinMode(VH, OUTPUT); pinMode(VL, OUTPUT);
   pinMode(WH, OUTPUT); pinMode(WL, OUTPUT);
+
+  // NOTE: 20 kHz PWM was tried (quieter) but appears to weaken torque ~4x with this
+  // high-side-PWM/low-side-static drive scheme — reverted to the default to restore torque.
+  // analogWriteFrequency(UH, 20000); analogWriteFrequency(VH, 20000); analogWriteFrequency(WH, 20000);
   motorOff();
 
   // SPI (AS5048A)
@@ -394,13 +550,27 @@ void setup() {
 
   // I2C (AS5600)
   Wire.begin(SDA_PIN, SCL_PIN);
-  Wire.setClock(100000);
+  Wire.setClock(I2C_HZ);
   Wire.setTimeOut(5);
+  setAS5600SlowFilter(3);   // 2x slow filter (was default 16x) for lower pendulum latency
 
   delay(500);
 
-  // FOC auto-calibration
-  calibrateFOC();
+  // Load persisted calibration; only sweep if we've never calibrated. This keeps
+  // the cable from re-winding on every boot (the sweep moves the arm).
+  prefs.begin("furuta", false);
+  loadCal();
+  if (foc_valid) {
+    Serial.print("# FOC cal loaded from flash: dir="); Serial.print(foc_dir);
+    Serial.print(" offset="); Serial.print(foc_offset * 57.3f, 0);
+    Serial.print("  UPRIGHT_RAW="); Serial.println(UPRIGHT_RAW);
+    Serial.println("#   (run 'calfoc' to re-calibrate, 'clearcal' to wipe)");
+  } else {
+    calibrateFOC();
+    foc_valid = true;
+    saveCal();
+    Serial.println("# FOC cal saved to flash (won't sweep again on boot)");
+  }
 
   // Init sensors
   updateSensors(0);
@@ -408,7 +578,48 @@ void setup() {
   loop_us = micros();
 
   Serial.println("# Furuta FOC Balance (GM3506 + AS5048A + AS5600)");
-  Serial.println("# cmds: bal | t <V> | s | k <4> | tr <deg> | params | calhang | raw");
+  Serial.println("# cmds: bal | t <V> | s | k <4> | tr <deg> | log | nolog | calhang | calup | calfoc | clearcal | params");
+}
+
+// ============================================================
+// RL on-chip policy: obs[6] -> H0 (relu) -> H1 (relu) -> mu -> clip -> tanh -> action
+// obs MUST match rl/furuta_env.py: [cos(th),sin(th),thd/15,clip(phi/pi,-2,2),phid/25,prev_a]
+// ============================================================
+float rlForward(const float *obs) {
+  static float h0[RL_H0], h1[RL_H1];
+  for (int i = 0; i < RL_H0; i++) {                 // layer 0: (H0 x 6)
+    float s = RL_B0[i];
+    for (int j = 0; j < RL_OBS; j++) s += RL_W0[i * RL_OBS + j] * obs[j];
+    h0[i] = s > 0.0f ? s : 0.0f;
+  }
+  for (int i = 0; i < RL_H1; i++) {                 // layer 1: (H1 x H0)
+    float s = RL_B1[i];
+    for (int j = 0; j < RL_H0; j++) s += RL_W1[i * RL_H0 + j] * h0[j];
+    h1[i] = s > 0.0f ? s : 0.0f;
+  }
+  float mu = RL_BM[0];                              // mu: (1 x H1)
+  for (int j = 0; j < RL_H1; j++) mu += RL_WM[j] * h1[j];
+  if (mu >  RL_CLIP_MEAN) mu =  RL_CLIP_MEAN;       // gSDE mean clamp (matches export)
+  if (mu < -RL_CLIP_MEAN) mu = -RL_CLIP_MEAN;
+  return tanhf(mu);                                 // action in [-1,1]
+}
+
+void rlStep(float dt) {
+  float phi = phi_full - rl_phi_ref;               // arm relative to engage point
+  if (fabsf(phi) > RL_ARM_LIMIT) {                  // cable guard
+    run_mode = MODE_IDLE; motorOff();
+    Serial.println("# RL: arm limit -> stop"); return;
+  }
+  float obs[RL_OBS] = {
+    cosf(theta_angle), sinf(theta_angle),
+    theta_dot_filt / 15.0f,
+    constrain(phi / PI, -2.0f, 2.0f),
+    phi_dot_filt / 25.0f,
+    rl_prev_action,
+  };
+  float a = rlForward(obs);
+  rl_prev_action = a;
+  driveVoltage(a * 6.0f);                            // V=6*action, driveVoltage clips to vlim
 }
 
 void loop() {
@@ -427,9 +638,24 @@ void loop() {
     case MODE_MANUAL:
       driveVoltage(manual_voltage);
       break;
+    case MODE_RL:
+      rlStep(dt);
+      break;
     default:
       motorOff();
       break;
+  }
+
+  // System-ID telemetry: one CSV-in-brackets line per tick at the loop rate.
+  if (stream_log) {
+    Serial.print("log=["); Serial.print(now / 1000);
+    Serial.print(","); Serial.print(phi_angle, 5);
+    Serial.print(","); Serial.print(theta_angle, 5);
+    Serial.print(","); Serial.print(phi_dot_filt, 4);
+    Serial.print(","); Serial.print(theta_dot_filt, 4);
+    Serial.print(","); Serial.print(last_V, 4);
+    Serial.print(","); Serial.print(as5600_last_raw);
+    Serial.println("]");
   }
 
   // Serial commands

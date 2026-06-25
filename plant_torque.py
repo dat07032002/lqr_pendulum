@@ -34,7 +34,7 @@ L_P = L_ROD / 2.0     # center of mass from pivot [m]
 J_P = M_ROD * L_ROD**2 / 3.0   # moment of inertia about pivot [kg*m^2]
 
 # Arm (point mass at L_ARM from motor axis, plus motor rotor)
-L_ARM = 0.03          # arm pivot radius [m]
+L_ARM = 0.035         # arm pivot radius [m] (measured)
 M_ARM = 0.015         # arm assembly mass [kg]
 J_ROTOR = 5e-5        # motor rotor inertia [kg*m^2] (typical GM3506)
 J_ARM = M_ARM * L_ARM**2 + J_ROTOR   # total arm inertia about motor axis
