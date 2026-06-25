@@ -75,7 +75,8 @@ const float LOBS[12] = {0.990201f, -0.001070f, 0.004634f,
 float Kgain[4] = {-4.656349f, -62.347487f, -1.531077f, -4.535903f};
 
 // === Runtime state ===
-enum RunMode : uint8_t { MODE_IDLE, MODE_MANUAL, MODE_BAL_ARMED, MODE_BALANCING, MODE_RL };
+enum RunMode : uint8_t { MODE_IDLE, MODE_MANUAL, MODE_BAL_ARMED, MODE_BALANCING, MODE_RL,
+                         MODE_RL_RECOVER };
 RunMode run_mode = MODE_IDLE;
 
 // RL on-chip policy state (MODE_RL): prev_action goes into the obs; phi_ref recenters the
@@ -88,6 +89,10 @@ const float RL_ARM_LIMIT = 160.0f * PI / 180.0f;   // PC-in-loop used the same c
 bool rl_autostart_pending = true;
 unsigned long boot_ms = 0;
 const unsigned long RL_AUTOSTART_MS = 4000;        // delay before auto-engage
+// Auto-recovery: if the policy winds the arm to the cable guard, unwind it back to center and
+// re-engage instead of dying in IDLE. So a failed swing-up self-retries (plug-and-play).
+unsigned long rl_recover_ms = 0;
+const unsigned long RL_RECOVER_TIMEOUT_MS = 6000;  // give up homing after this -> IDLE
 
 float bal_theta_ref = 0.0f;
 float bal_handoff_rad = 5.0f * PI / 180.0f;
@@ -615,9 +620,9 @@ float rlForward(const float *obs) {
 
 void rlStep(float dt) {
   float phi = phi_full - rl_phi_ref;               // arm relative to engage point
-  if (fabsf(phi) > RL_ARM_LIMIT) {                  // cable guard
-    run_mode = MODE_IDLE; motorOff();
-    Serial.println("# RL: arm limit -> stop"); return;
+  if (fabsf(phi) > RL_ARM_LIMIT) {                  // cable guard -> unwind + retry
+    run_mode = MODE_RL_RECOVER; rl_recover_ms = millis(); motorOff();
+    Serial.println("# RL: arm limit -> homing to recenter, will retry"); return;
   }
   float obs[RL_OBS] = {
     cosf(theta_angle), sinf(theta_angle),
@@ -629,6 +634,21 @@ void rlStep(float dt) {
   float a = rlForward(obs);
   rl_prev_action = a;
   driveVoltage(a * 6.0f);                            // V=6*action, driveVoltage clips to vlim
+}
+
+// Homing after a cable-guard hit: gently drive the arm back to the engage center (phi->0),
+// then re-engage the policy. Keeps rl_phi_ref so the cable actually unwinds. Times out to IDLE.
+void rlRecoverStep(float dt) {
+  float phi = phi_full - rl_phi_ref;
+  if (fabsf(phi) < 0.35f && fabsf(phi_dot_filt) < 1.0f) {   // recentered + slow -> retry
+    motorOff(); rl_prev_action = 0.0f; run_mode = MODE_RL;
+    Serial.println("# recentered -> re-engaging RL"); return;
+  }
+  if (millis() - rl_recover_ms > RL_RECOVER_TIMEOUT_MS) {   // stuck -> give up
+    run_mode = MODE_IDLE; motorOff();
+    Serial.println("# recover timeout -> idle ('rl' to retry)"); return;
+  }
+  driveVoltage(constrain(-1.5f * phi, -3.0f, 3.0f));        // P-home toward center (gentle)
 }
 
 void loop() {
@@ -657,6 +677,9 @@ void loop() {
       break;
     case MODE_RL:
       rlStep(dt);
+      break;
+    case MODE_RL_RECOVER:
+      rlRecoverStep(dt);
       break;
     default:
       motorOff();
